@@ -14,6 +14,20 @@ use crate::{
 const UDP_HEADER_LEN: usize = 8;
 const START_PORT: u16 = 33434;
 
+/// Ports from `START_PORT` up to `u16::MAX` are used first, then wrap to 1, skipping 0.
+fn port_from_id(id: ProbeId) -> u16 {
+    let (port, overflowed) = START_PORT.overflowing_add(id.0);
+    if overflowed { port + 1 } else { port }
+}
+
+fn id_from_port(port: u16) -> Option<ProbeId> {
+    match port {
+        0 => None,
+        port if port >= START_PORT => Some(ProbeId(port - START_PORT)),
+        port => Some(ProbeId(u16::MAX - START_PORT + port)),
+    }
+}
+
 pub struct Udp {
     target: IpAddr,
     payload_len: usize,
@@ -35,7 +49,7 @@ impl Replies for UdpReplies {
             return None;
         }
 
-        Some(ProbeId(source.port().checked_sub(START_PORT)?))
+        id_from_port(source.port())
     }
 
     fn classify(&self, _reply: &Reply<'_>) -> ReplyKind {
@@ -51,7 +65,7 @@ pub(crate) fn identify_from_error(reply: &Reply<'_>) -> Option<ProbeId> {
     // The port must be read from `msg_name` because `quoted` only includes the
     // quoted UDP payload and not its header.
     let port = reply.destination.as_ref()?.as_socket()?.port();
-    port.checked_sub(START_PORT).map(ProbeId)
+    id_from_port(port)
 }
 
 impl Udp {
@@ -122,10 +136,8 @@ impl Method for Udp {
 
     fn probe(&self, id: ProbeId) -> (Vec<u8>, SockAddr) {
         let packet = vec![0; self.payload_len];
-        (
-            packet,
-            SockAddr::from(SocketAddr::new(self.target, START_PORT + id.0)),
-        )
+        let port = port_from_id(id);
+        (packet, SockAddr::from(SocketAddr::new(self.target, port)))
     }
 
     fn max_reply_len(&self) -> usize {
@@ -142,7 +154,10 @@ mod test {
     use crate::{
         method::{
             ErrorReplies, Method, ProbeId, Replies, Reply, Udp,
-            udp::{START_PORT, UDP_HEADER_LEN, UdpReplies, identify_from_error},
+            udp::{
+                START_PORT, UDP_HEADER_LEN, UdpReplies, id_from_port, identify_from_error,
+                port_from_id,
+            },
         },
         net::{IPV6_HEADER_LENGTH, MIN_IPV4_HEADER_LEN},
     };
@@ -200,6 +215,24 @@ mod test {
         }
     }
 
+    /// Probe destination ports wrap to a minimum value of 1.
+    #[test]
+    fn test_probe_target_port_wraps() {
+        for target in TARGETS {
+            let probe_id = ProbeId((u16::MAX - START_PORT) + 1);
+            let (_, address) = Udp::try_new(target, PACKET_LENGTH).unwrap().probe(probe_id);
+            assert_eq!(address, sockaddr(target, 1).unwrap());
+        }
+    }
+
+    /// Every usable probe ID maps to a distinct port and back.
+    #[test]
+    fn test_port_round_trips() {
+        for id in 0..u16::MAX {
+            assert_eq!(id_from_port(port_from_id(ProbeId(id))), Some(ProbeId(id)));
+        }
+    }
+
     /// Packets that are below the minimum length are rejected.
     #[test]
     fn test_rejects_too_small_packet() {
@@ -238,12 +271,24 @@ mod test {
         }
     }
 
+    /// Error replies to wrapped destination ports are identified.
+    #[test]
+    fn test_identify_wrapped_error_reply() {
+        for target in TARGETS {
+            assert_eq!(
+                ERROR_REPLIES.identify(&reply(sockaddr(target, 1))),
+                Some(ProbeId(u16::MAX - START_PORT + 1)),
+                "{target}"
+            );
+        }
+    }
+
     /// Error replies without a destination port belonging to a probe are rejected.
     #[test]
     fn test_identify_rejects_unknown_destination() {
         for target in TARGETS {
             assert_eq!(
-                ERROR_REPLIES.identify(&reply(sockaddr(target, START_PORT - 1))),
+                ERROR_REPLIES.identify(&reply(sockaddr(target, 0))),
                 None,
                 "{target}"
             );
@@ -263,12 +308,24 @@ mod test {
         }
     }
 
+    /// Received replies from wrapped source ports are identified.
+    #[test]
+    fn test_identify_wrapped_received_reply() {
+        for target in TARGETS {
+            assert_eq!(
+                udp_replies(target).identify(&received(sockaddr(target, 1))),
+                Some(ProbeId(u16::MAX - START_PORT + 1)),
+                "{target}"
+            );
+        }
+    }
+
     /// Received replies that are not from a probe's port on the target are rejected.
     #[test]
     fn test_identify_rejects_unknown_source() {
         for target in TARGETS {
             assert_eq!(
-                udp_replies(target).identify(&received(sockaddr(target, 7))),
+                udp_replies(target).identify(&received(sockaddr(target, 0))),
                 None,
                 "{target}"
             );
