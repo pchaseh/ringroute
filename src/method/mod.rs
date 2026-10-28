@@ -29,12 +29,6 @@ pub trait Replies {
 
     /// Classify a reply.
     fn classify(&self, reply: &Reply<'_>) -> ReplyKind;
-
-    /// Read errors that should be ignored because they indicate a queued error
-    /// rather than a failure.
-    fn ignores_read_error(&self, _error: i32) -> bool {
-        false
-    }
 }
 
 /// Interprets the replies arriving on a socket error queue.

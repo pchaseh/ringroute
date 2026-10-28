@@ -69,10 +69,6 @@ impl Replies for TcpReplies {
     fn classify(&self, _reply: &Reply<'_>) -> ReplyKind {
         ReplyKind::Destination
     }
-
-    fn ignores_read_error(&self, error: i32) -> bool {
-        error == -libc::EHOSTUNREACH
-    }
 }
 
 pub(crate) fn identify_from_error(reply: &Reply<'_>, want_source_port: u16) -> Option<ProbeId> {
@@ -605,15 +601,6 @@ mod test {
                 ReplyKind::Destination,
                 "{target}"
             );
-        }
-    }
-
-    /// "Host Unreachable" messages are ignored by the [`TcpReplies`] reader.
-    #[test]
-    fn test_tcp_replies_ignore_host_unreachable() {
-        for target in TARGETS {
-            assert!(tcp_replies(target).ignores_read_error(-libc::EHOSTUNREACH));
-            assert!(!tcp_replies(target).ignores_read_error(-libc::ECONNREFUSED));
         }
     }
 }

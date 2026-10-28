@@ -33,10 +33,6 @@ impl Replies for EchoReplies {
         // Only the target answers an echo request.
         ReplyKind::Destination
     }
-
-    fn ignores_read_error(&self, error: i32) -> bool {
-        error == -libc::EHOSTUNREACH
-    }
 }
 
 pub struct Icmp {
@@ -210,13 +206,6 @@ mod test {
                 "{target}"
             );
         }
-    }
-
-    /// "Host Unreachable" messages are ignored by the [`EchoReplies`] reader.
-    #[test]
-    fn test_echo_replies_ignore_host_unreachable() {
-        assert!(EchoReplies.ignores_read_error(-libc::EHOSTUNREACH));
-        assert!(!EchoReplies.ignores_read_error(-libc::ECONNREFUSED));
     }
 
     mod v4 {

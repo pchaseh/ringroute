@@ -444,10 +444,10 @@ pub fn run(
                         reader.schedule(&mut sq)?;
                     }
 
-                    // Ignore errors on the receive queue that we expect to see on the
-                    // error queue. We can observe these if there are queued socket errors
-                    // we have yet to read from the error queue
-                    ret < 0 && !reader.queue.replies.ignores_read_error(ret)
+                    // `-libc::EHOSTUNREACH` is expected for the error queue, but may appear on the
+                    // receive queue if there are queued socket errors we have yet to read from the
+                    // error queue.
+                    ret < 0 && ret != -libc::EHOSTUNREACH
                 }
             };
 

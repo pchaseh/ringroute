@@ -55,10 +55,6 @@ impl Replies for UdpReplies {
     fn classify(&self, _reply: &Reply<'_>) -> ReplyKind {
         ReplyKind::Destination
     }
-
-    fn ignores_read_error(&self, error: i32) -> bool {
-        error == -libc::EHOSTUNREACH
-    }
 }
 
 pub(crate) fn identify_from_error(reply: &Reply<'_>) -> Option<ProbeId> {
