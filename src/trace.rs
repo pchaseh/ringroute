@@ -59,15 +59,27 @@ impl State {
 
 #[bitfield(u64)]
 pub struct UserData {
-    /// The slab key of a write, or the index of a reader.
+    /// The slab key of a write, the index of a reader, or the index of a timeout's probe.
     pub slot: u16,
     #[bits(48)]
     pub state: State,
 }
 
+#[derive(Debug)]
+enum Status {
+    /// Not yet sent.
+    Unsent,
+    /// Scheduled to be sent.
+    Sending,
+    /// Successfully sent.
+    InFlight { sent_at: Instant },
+    /// Answered, expired, or failed to send.
+    Done,
+}
+
 pub struct Probe {
     pub ttl: u8,
-    sent_at: Option<Instant>,
+    status: Status,
     pub result: Option<ProbeResult>,
 }
 
@@ -169,13 +181,14 @@ fn schedule_write(
     sending: &mut Slab<Pin<Box<Outgoing>>>,
     method: &dyn Method,
     id: ProbeId,
-    ttl: u8,
+    probe: &mut Probe,
+    timeout: &types::Timespec,
     sq: &mut squeue::SubmissionQueue,
 ) -> anyhow::Result<()> {
     let (packet, destination) = method.probe(id);
-    let slot = sending.insert(Outgoing::new(packet, destination, ttl, id));
+    let slot = sending.insert(Outgoing::new(packet, destination, probe.ttl, id));
 
-    let entry = opcode::SendMsg::new(types::Fd(fd.as_raw_fd()), &sending[slot].msg)
+    let sendmsg_entry = opcode::SendMsg::new(types::Fd(fd.as_raw_fd()), &sending[slot].msg)
         .build()
         .user_data(
             UserData::new()
@@ -184,12 +197,22 @@ fn schedule_write(
                 .into_bits(),
         );
 
+    let timeout_entry = opcode::Timeout::new(timeout).build().user_data(
+        UserData::new()
+            .with_slot(id.0)
+            .with_state(State::Timeout)
+            .into_bits(),
+    );
+
     // SAFETY: Caller must ensure that the `sending` entry will survive until
-    // the corresponding write completion arrives.
-    if let Err(error) = unsafe { sq.push(&entry) } {
+    // the corresponding write completion arrives, and `timeout` until the
+    // corresponding timeout completion arrives.
+    if let Err(error) = unsafe { sq.push_multiple(&[sendmsg_entry, timeout_entry]) } {
         sending.remove(slot);
         return Err(error.into());
     }
+
+    probe.status = Status::Sending;
 
     Ok(())
 }
@@ -254,13 +277,13 @@ impl<'a> Multishot<'a> {
 /// Given a completion representing a successful receive, process the response.
 ///
 /// Records a [`ProbeResult`] for the probe the reply answers, unless that probe
-/// already has one.
+/// already has one, and returns that probe's index.
 fn handle_read(
     cqe: &cqueue::Entry,
     buf_ring: &IoUringBufRing<Vec<u8>>,
     reader: &Multishot<'_>,
     probes: &mut [Probe],
-) {
+) -> Option<usize> {
     let buffer_id = cqueue::buffer_select(cqe.flags()).expect("read has a buffer ID");
 
     let len = cqe.result() as usize;
@@ -275,12 +298,11 @@ fn handle_read(
     let (source, destination, error) = if reader.queue.err_queue {
         if message.is_control_data_truncated() {
             error!("error queue cmsg did not fit in {RECVERR_CONTROL_LEN} bytes");
-            return;
+            return None;
         }
 
-        let Some(extended) = parse_ip_recverr(message.control_data()) else {
-            return;
-        };
+        let extended = parse_ip_recverr(message.control_data())?;
+
         (
             parse_sockaddr(extended.source_bytes),
             parse_sockaddr(message.name_data()),
@@ -296,19 +318,14 @@ fn handle_read(
         error,
     };
 
-    let Some(probe) = reader
-        .queue
-        .replies
-        .identify(&reply)
-        .and_then(|probe| probes.get_mut(probe.index()))
-    else {
-        return;
-    };
+    let index = reader.queue.replies.identify(&reply)?.index();
+    let probe = probes.get_mut(index)?;
     if probe.result.is_some() {
-        return;
+        return None;
     }
-    let Some(sent_at) = probe.sent_at else {
-        return;
+    let sent_at = match probe.status {
+        Status::InFlight { sent_at } => sent_at,
+        _ => return None,
     };
 
     probe.result = Some(ProbeResult {
@@ -319,6 +336,8 @@ fn handle_read(
         rtt: sent_at.elapsed(),
         kind: reader.queue.replies.classify(&reply),
     });
+    probe.status = Status::Done;
+    Some(index)
 }
 
 /// Check that all io_uring features in use are supported on this system.
@@ -340,11 +359,59 @@ fn check_features_supported() -> anyhow::Result<()> {
     Ok(())
 }
 
+struct Cursors {
+    /// Oldest probe that isn't [`Status::Done`].
+    head: usize,
+    /// Next probe to send.
+    next: usize,
+    /// One past the last probe to send.
+    end: usize,
+}
+
+impl Cursors {
+    fn new(end: usize) -> Self {
+        Self {
+            head: 0,
+            next: 0,
+            end,
+        }
+    }
+
+    /// Return true if `head` is at or ahead of `end`.
+    fn exhausted(&self) -> bool {
+        self.head >= self.end
+    }
+
+    /// Return true if `next` is before `end`.
+    fn has_next(&self) -> bool {
+        self.next < self.end
+    }
+
+    /// Return `next` and then advance it.
+    fn take(&mut self) -> Option<usize> {
+        if !self.has_next() {
+            return None;
+        }
+
+        let popped = self.next;
+        self.next += 1;
+        Some(popped)
+    }
+
+    /// Advance the head to the first probe that doesn't have the status [`Status::Done`].
+    fn advance_head(&mut self, probes: &[Probe]) {
+        while self.head < self.next && matches!(probes[self.head].status, Status::Done) {
+            self.head += 1;
+        }
+    }
+}
+
 pub fn run(
     method: &dyn Method,
     hops: RangeInclusive<u8>,
     timeout: Duration,
     count: u16,
+    simultaneous: u16,
 ) -> anyhow::Result<Vec<Probe>> {
     check_features_supported()?;
 
@@ -355,20 +422,23 @@ pub fn run(
         .flat_map(|ttl| iter::repeat_n(ttl, count as usize))
         .map(|ttl| Probe {
             ttl,
-            sent_at: None,
+            status: Status::Unsent,
             result: None,
         })
         .collect::<Vec<_>>();
 
-    // One send per probe, one read per reader, plus our timeout.
-    let ring_size = queues.len() + probes.len() + 1;
+    let max_in_flight = probes.len().min(simultaneous.into());
+    let timeout: types::Timespec = timeout.into();
+
+    // One send and one timeout per in-flight probe plus one read per reader.
+    let ring_size = (2 * max_in_flight) + queues.len() + 1;
     let mut ring = IoUring::new(u32::try_from(ring_size)?)?;
 
     let buf_ring = IoUringBufRing::new_with_flags(
         &ring,
-        // One buffer per probe in theory, but in reality we can require more if
+        // One buffer per in-flight probe in theory, but in reality we can require more if
         // buffers can't be recycled before getting queued.
-        2 * u16::try_from(probes.len())?,
+        2 * u16::try_from(max_in_flight)?,
         0,
         RECVMSG_OVERHEAD + method.max_reply_len(),
         0,
@@ -388,29 +458,29 @@ pub fn run(
         reader.schedule(&mut sq)?;
     }
 
+    let mut outstanding = 0;
+
+    let mut cursors = Cursors::new(probes.len());
     let mut sending = Slab::new();
 
-    for (index, probe) in probes.iter().enumerate() {
-        schedule_write(
-            fd,
-            &mut sending,
-            method,
-            ProbeId(index as u16),
-            probe.ttl,
-            &mut sq,
-        )?;
-    }
-
-    let timeout_ts: types::Timespec = timeout.into();
-    let timeout_entry = opcode::Timeout::new(&timeout_ts)
-        .build()
-        .user_data(UserData::new().with_state(State::Timeout).into_bits());
-    // SAFETY: `timeout_ts` has the same lifetime as the ring.
-    unsafe { sq.push(&timeout_entry)? };
-
-    sq.sync();
-
     loop {
+        while outstanding < max_in_flight
+            && let Some(current) = cursors.take()
+        {
+            schedule_write(
+                fd,
+                &mut sending,
+                method,
+                ProbeId(current as u16),
+                &mut probes[current],
+                &timeout,
+                &mut sq,
+            )?;
+
+            sq.sync();
+            outstanding += 1;
+        }
+
         match submitter.submit_and_wait(1) {
             Ok(_) => (),
             Err(ref err) if err.raw_os_error() == Some(libc::EBUSY) => (),
@@ -424,25 +494,55 @@ pub fn run(
             let state = user_data.state();
 
             let failed = match state {
-                // A successful timeout results in `-libc::ETIME`
-                State::Timeout => ret != -libc::ETIME,
+                State::Timeout => {
+                    let probe = &mut probes[usize::from(user_data.slot())];
+
+                    if !matches!(probe.status, Status::Done) {
+                        probe.status = Status::Done;
+                        outstanding -= 1;
+                        cursors.advance_head(&probes);
+                    }
+
+                    // A successful timeout results in `-libc::ETIME`.
+                    ret != -libc::ETIME
+                }
                 State::Write => {
                     let outgoing = sending.remove(usize::from(user_data.slot()));
-                    if ret >= 0 {
-                        probes[outgoing.probe.index()].sent_at = Some(Instant::now());
+                    // The probe's timeout may have already fired.
+                    if ret >= 0 && !matches!(probes[outgoing.probe.index()].status, Status::Done) {
+                        probes[outgoing.probe.index()].status = Status::InFlight {
+                            sent_at: Instant::now(),
+                        };
                     }
+
                     ret < 0
                 }
                 State::Read => {
                     let reader = &readers[usize::from(user_data.slot())];
 
-                    if ret >= 0 {
-                        handle_read(&cqe, &buf_ring, reader, &mut probes);
+                    if ret >= 0
+                        && let Some(index) = handle_read(&cqe, &buf_ring, reader, &mut probes)
+                    {
+                        outstanding -= 1;
+                        cursors.advance_head(&probes);
+
+                        if probes[index]
+                            .result
+                            .as_ref()
+                            .is_some_and(|r| r.kind.terminates_trace())
+                        {
+                            // Don't simply take `index` or the other `count - 1` probes would
+                            // not be sent for the last hop. Replies can arrive out of order, so
+                            // keep the lowest end seen.
+                            let count = usize::from(count);
+                            let end = (index + 1).next_multiple_of(count);
+                            cursors.end = cursors.end.min(end);
+                        }
                     }
 
                     if !cqueue::more(cqe.flags()) {
                         reader.schedule(&mut sq)?;
-                    }
+                    };
 
                     // `-libc::EHOSTUNREACH` is expected for the error queue, but may appear on the
                     // receive queue if there are queued socket errors we have yet to read from the
@@ -456,15 +556,7 @@ pub fn run(
                 error!("error completing {state:?}: {error:?}");
             }
 
-            let done = (sending.is_empty()
-                && probes
-                    .chunk_by(|a, b| a.ttl == b.ttl)
-                    .take_while(|hop| hop.iter().any(|p| p.result.is_some()))
-                    .flatten()
-                    .filter_map(|p| p.result.as_ref())
-                    .any(|r| r.kind.terminates_trace()))
-                || state == State::Timeout;
-
+            let done = sending.is_empty() && cursors.exhausted();
             if done {
                 return Ok(probes);
             }

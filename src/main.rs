@@ -14,8 +14,6 @@ use clap::{Parser, ValueEnum};
 use method::{Icmp, Tcp, Udp};
 use trace::Probe;
 
-const MAX_PROBES_PER_HOP: i64 = 10;
-
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum MethodArg {
     Icmp,
@@ -58,7 +56,7 @@ pub(crate) struct Args {
     #[arg(short = 'H', long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(1..))]
     max_hops: u8,
 
-    /// Max number of seconds to wait for responses.
+    /// Max number of seconds to wait for each probe's response.
     #[arg(short, long = "timeout-secs", value_name = "TIMEOUT_SECS", default_value = "5", value_parser = |s: &str| s.parse().map(Duration::from_secs))]
     timeout: Duration,
 
@@ -74,9 +72,13 @@ pub(crate) struct Args {
     #[arg(short, long, value_enum, default_value_t = IpVersionArg::Auto)]
     ip_version: IpVersionArg,
 
-    /// Number of probes to send per hop [max: 10].
-    #[arg(short, long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..MAX_PROBES_PER_HOP))]
+    /// Number of probes to send per hop.
+    #[arg(short, long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
     count: u16,
+
+    /// Number of probes to be tried simultaneously.
+    #[arg(short = 'N', long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..))]
+    simultaneous: u16,
 }
 
 /// Print the results of a trace to standard output.
@@ -148,6 +150,13 @@ fn main() -> anyhow::Result<()> {
         bail!("--first-hop must be less than --max-hops")
     }
 
+    let hops = args.first_hop..=args.max_hops;
+
+    let max_probes = usize::from(u16::MAX);
+    if hops.len() * usize::from(args.count) > max_probes {
+        bail!("number of hops * --count must be no greater than {max_probes}");
+    }
+
     let target = if let Some(addr) = maybe_ip(&args.target) {
         if !ip_version_matches(&addr, args.ip_version) {
             bail!("--target IP version does not match --ip-version ")
@@ -175,9 +184,10 @@ fn main() -> anyhow::Result<()> {
 
     let probes = trace::run(
         method.as_ref(),
-        args.first_hop..=args.max_hops,
+        hops,
         args.timeout,
         args.count,
+        args.simultaneous,
     )?;
     print_results(&probes);
 
